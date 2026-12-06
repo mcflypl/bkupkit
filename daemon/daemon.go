@@ -38,7 +38,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -152,6 +151,8 @@ func Start(ctx context.Context, o Options) error {
 	var mu sync.Mutex
 	state := State{StartedAt: time.Now().UTC(), Schedule: o.Schedule, Interval: Interval(sched, time.Now()).Seconds()}
 	state.NextRun = sched.Next(time.Now())
+	o.Metrics.setNextRun(state.NextRun)
+	o.Metrics.setInterval(Interval(sched, time.Now()))
 	_ = WriteState(o.HealthFile, state)
 
 	var srv *http.Server
@@ -190,6 +191,7 @@ func Start(ctx context.Context, o Options) error {
 		state.NextRun = sched.Next(time.Now())
 		s := state
 		mu.Unlock()
+		o.Metrics.setNextRun(s.NextRun)
 		if werr := WriteState(o.HealthFile, s); werr != nil {
 			log.Warn("Could not write health state", "error", werr)
 		}
@@ -201,8 +203,8 @@ func Start(ctx context.Context, o Options) error {
 	}
 
 	c := cron.New(cron.WithParser(Parser), cron.WithChain(
-		cron.Recover(cronLogger{log}),
-		cron.SkipIfStillRunning(cronLogger{log}),
+		cron.Recover(cronLogger{l: log}),
+		cron.SkipIfStillRunning(cronLogger{l: log, m: o.Metrics}),
 	))
 	if _, err := c.AddFunc(o.Schedule, job); err != nil {
 		return err
@@ -228,10 +230,14 @@ func Start(ctx context.Context, o Options) error {
 	return nil
 }
 
-type cronLogger struct{ l *slog.Logger }
+type cronLogger struct {
+	l *slog.Logger
+	m *Metrics
+}
 
 func (c cronLogger) Info(msg string, kv ...any) {
 	if msg == "skip" {
+		c.m.skip()
 		c.l.Warn("Previous backup still running; skipping this run")
 		return
 	}
@@ -240,70 +246,4 @@ func (c cronLogger) Info(msg string, kv ...any) {
 
 func (c cronLogger) Error(err error, msg string, kv ...any) {
 	c.l.Error("cron: "+msg, append(kv, "error", err)...)
-}
-
-// Metrics is a tiny Prometheus text-format registry (no dependency).
-type Metrics struct {
-	mu      sync.Mutex
-	targets map[string]*targetMetrics
-	runs    map[string]float64
-}
-
-type targetMetrics struct {
-	lastRun, lastSuccess, duration, size float64
-	failures                             float64
-}
-
-// NewMetrics returns an empty registry.
-func NewMetrics() *Metrics {
-	return &Metrics{targets: map[string]*targetMetrics{}, runs: map[string]float64{}}
-}
-
-// Observe records one target's backup.
-func (m *Metrics) Observe(target string, success bool, d time.Duration, size int64) {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	t := m.targets[target]
-	if t == nil {
-		t = &targetMetrics{}
-		m.targets[target] = t
-	}
-	now := float64(time.Now().Unix())
-	t.lastRun, t.duration = now, d.Seconds()
-	if success {
-		t.lastSuccess, t.size = now, float64(size)
-		m.runs["success"]++
-	} else {
-		t.failures++
-		m.runs["failure"]++
-	}
-}
-
-func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	names := make([]string, 0, len(m.targets))
-	for k := range m.targets {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	write := func(name, help, typ string, get func(*targetMetrics) float64) {
-		_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, typ)
-		for _, n := range names {
-			_, _ = fmt.Fprintf(w, "%s{target=%q} %g\n", name, n, get(m.targets[n]))
-		}
-	}
-	write("bkup_last_run_timestamp_seconds", "Time of the last backup attempt.", "gauge", func(t *targetMetrics) float64 { return t.lastRun })
-	write("bkup_last_success_timestamp_seconds", "Time of the last successful backup.", "gauge", func(t *targetMetrics) float64 { return t.lastSuccess })
-	write("bkup_last_duration_seconds", "Duration of the last backup.", "gauge", func(t *targetMetrics) float64 { return t.duration })
-	write("bkup_last_size_bytes", "Stored size of the last successful backup.", "gauge", func(t *targetMetrics) float64 { return t.size })
-	write("bkup_failures_total", "Failed backups.", "counter", func(t *targetMetrics) float64 { return t.failures })
-	_, _ = fmt.Fprintf(w, "# HELP bkup_runs_total Backups by status.\n# TYPE bkup_runs_total counter\n")
-	for _, s := range []string{"success", "failure"} {
-		_, _ = fmt.Fprintf(w, "bkup_runs_total{status=%q} %g\n", s, m.runs[s])
-	}
 }

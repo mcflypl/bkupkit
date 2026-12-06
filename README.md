@@ -13,6 +13,7 @@ A tool only implements an `engine.Engine`: what to back up, how to write a raw d
 | Local, S3, GCS, Azure, SFTP, FTP ([go-storage](https://github.com/jkaninda/go-storage)) | `store` |
 | Artifact names `<name>_<YYYYMMDD_HHMMSS><ext>` | `naming` |
 | Backup index, sidecars, retention, reconcile | `index` |
+| Tiered retention policies | `retention` |
 | External processes without a shell, safe kill semantics | `execx` |
 | Email (SMTP or [Posta](https://github.com/goposta/posta-go)), Telegram, Slack, Discord, ntfy, webhook, healthcheck pings | `notify` |
 | Cron daemon, health state, Prometheus metrics | `daemon` |
@@ -84,6 +85,20 @@ Each storage directory holds an index file, `BACKUP_INDEX_NAME` (default `{tool}
 - Index updates use conditional writes (S3 `If-Match`, GCS generations, Azure ETags, local lock files). On SFTP and FTP they fall back to a lock file with an expiry.
 - `reconcile` rebuilds the index from sidecars whenever it drifts.
 - Index names are validated: plain file names ending in `.json`, never `info.json`, and never anything that looks like a backup file.
+
+## Retention
+
+`BACKUP_RETENTION_DAYS` and `BACKUP_RETENTION_COUNT` give a flat limit. `BACKUP_RETENTION_POLICY` replaces both with age tiers, each keeping the newest backup of every period up to its age:
+
+```
+BACKUP_RETENTION_POLICY=30d:all,1y:daily,5y:monthly,forever:yearly
+```
+
+Ages are `N` followed by `h`, `d`, `w`, `m` (calendar months) or `y`, and `forever` for a last tier without limit; without it, backups older than the last age are deleted. Grains are `all`, `hourly`, `daily`, `weekly` (ISO weeks), `monthly` and `yearly`, in the time zone of the process (`TZ`). Tiers must grow older and may not keep more than a younger one. A YAML job takes `retentionPolicy:`, an extra storage `backup_retention_policy:`. `prune --dry-run` lists every backup with the tier that keeps or drops it.
+
+## Metrics
+
+In daemon mode, `METRICS_ADDR` serves `/metrics` (Prometheus text format) and `/healthz`. Per target: `bkup_last_run_timestamp_seconds`, `bkup_last_status`, `bkup_last_success_timestamp_seconds`, `bkup_last_duration_seconds`, `bkup_last_size_bytes`, `bkup_last_raw_size_bytes`, `bkup_in_progress`, `bkup_failures_total`, `bkup_retention_deleted_total`, `bkup_retention_failures_total`; per target and storage, from the index: `bkup_stored_backups`, `bkup_stored_bytes`, `bkup_oldest_backup_timestamp_seconds`; plus `bkup_runs_total{status}`, `bkup_copy_failures_total{storage}`, `bkup_skipped_runs_total`, `bkup_next_run_timestamp_seconds`, `bkup_schedule_interval_seconds` and `bkup_build_info`. At start the last success and the stored backups are read from the indexes, so a restarted daemon reports them before its first run; `bkup_last_status` appears after the first run.
 
 ## Memory
 

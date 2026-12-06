@@ -80,6 +80,8 @@ func (a *App) backupCmd() *cobra.Command {
 					return withCode(ExitConfig, err)
 				}
 				metrics := daemon.NewMetrics()
+				metrics.SetBuild(a.Engine.Tool(), a.Version)
+				s.seedMetrics(cmd.Context(), jobs, metrics)
 				return daemon.Start(cmd.Context(), daemon.Options{
 					Schedule:    schedule,
 					RunOnStart:  s.v.Bool(config.RunOnStart),
@@ -149,7 +151,8 @@ func (s *session) runBackups(ctx context.Context, jobs []*config.Values, metrics
 				t.Values = jv
 			}
 			start := time.Now()
-			br, pruned, err := s.backupTarget(ctx, t, len(targets) > 1)
+			metrics.Start(t.Name)
+			br, pruned, err := s.backupTarget(ctx, t, len(targets) > 1, metrics)
 			if err != nil {
 				errs = append(errs, err)
 				s.fail(ctx, notifier, t.Name, err, metrics, time.Since(start))
@@ -157,7 +160,7 @@ func (s *session) runBackups(ctx context.Context, jobs []*config.Values, metrics
 			}
 			res.Backups = append(res.Backups, br)
 			res.Pruned = append(res.Pruned, pruned...)
-			metrics.Observe(t.Name, true, br.Duration, br.Size)
+			metrics.Observe(t.Name, daemon.Run{Success: true, Duration: br.Duration, Size: br.Size, RawSize: br.RawSize})
 			notifier.Send(ctx, notify.Event{
 				Success: true, Tool: s.app.Engine.Tool(), ToolVersion: s.app.Version, Engine: s.app.Engine.Kind(),
 				Database: t.Name, File: br.File, Duration: br.Duration.Round(time.Millisecond).String(), DurationMS: br.DurationMS,
@@ -185,7 +188,7 @@ func (s *session) runBackups(ctx context.Context, jobs []*config.Values, metrics
 
 func (s *session) fail(ctx context.Context, n *notify.Notifier, name string, err error, m *daemon.Metrics, d time.Duration) {
 	s.log.Error("Backup failed", "database", name, "error", err)
-	m.Observe(name, false, d, 0)
+	m.Observe(name, daemon.Run{Duration: d})
 	n.Send(ctx, notify.Event{Success: false, Tool: s.app.Engine.Tool(), ToolVersion: s.app.Version, Engine: s.app.Engine.Kind(), Database: name, Error: err.Error()})
 }
 
@@ -225,7 +228,7 @@ func openIndex(e engine.Engine, loc *store.Location, v *config.Values, name, db 
 	return index.New(loc, ixName, e.Tool(), log), nil
 }
 
-func (s *session) backupTarget(ctx context.Context, t engine.Target, multi bool) (*pipeline.BackupResult, []string, error) {
+func (s *session) backupTarget(ctx context.Context, t engine.Target, multi bool, m *daemon.Metrics) (*pipeline.BackupResult, []string, error) {
 	v := t.Values
 	if d := v.Duration(config.BackupTimeout); d > 0 {
 		var cancel context.CancelFunc
@@ -267,11 +270,13 @@ func (s *session) backupTarget(ctx context.Context, t engine.Target, multi bool)
 	if err != nil {
 		return nil, nil, err
 	}
-	s.replicate(ctx, v, loc, br, name, t)
+	s.replicate(ctx, v, loc, br, name, t, m)
 	pruned, err := s.retention(ctx, v, loc, ix, name, false, nil)
 	if err != nil {
 		s.log.Warn("Retention failed", "error", err)
 	}
+	m.Retention(t.Name, len(pruned), err)
+	s.recordStored(ctx, m, ix, loc, name, t.Name)
 	return br, pruned, nil
 }
 
@@ -344,7 +349,7 @@ func (s *session) retention(ctx context.Context, v *config.Values, loc *store.Lo
 }
 
 // replicate copies the new backup to the extra storages of the config file.
-func (s *session) replicate(ctx context.Context, v *config.Values, src *store.Location, br *pipeline.BackupResult, name string, t engine.Target) {
+func (s *session) replicate(ctx context.Context, v *config.Values, src *store.Location, br *pipeline.BackupResult, name string, t engine.Target, m *daemon.Metrics) {
 	if s.file == nil || len(s.file.Storages) == 0 {
 		return
 	}
@@ -357,6 +362,7 @@ func (s *session) replicate(ctx context.Context, v *config.Values, src *store.Lo
 		dst, err := store.Open(ev)
 		if err != nil {
 			s.log.Warn("Could not open extra storage", "storage", i+1, "error", err)
+			m.CopyFailed(fmt.Sprintf("storage-%d", i+1))
 			continue
 		}
 		err = func() error {
@@ -382,14 +388,18 @@ func (s *session) replicate(ctx context.Context, v *config.Values, src *store.Lo
 					s.log.Warn("Copy stored but its index could not be updated", "storage", dst.Display, "error", err)
 				}
 			}
-			if _, err := s.retention(ctx, ev, dst, ix, name, false, nil); err != nil {
+			pruned, err := s.retention(ctx, ev, dst, ix, name, false, nil)
+			if err != nil {
 				s.log.Warn("Retention failed", "storage", dst.Display, "error", err)
 			}
+			m.Retention(t.Name, len(pruned), err)
+			s.recordStored(ctx, m, ix, dst, name, t.Name)
 			s.log.Info("Backup copied", "storage", dst.Kind, "location", dst.Display)
 			return nil
 		}()
 		if err != nil {
 			s.log.Warn("Could not copy the backup to an extra storage", "storage", dst.Display, "error", err)
+			m.CopyFailed(dst.Display)
 		}
 	}
 }
@@ -400,4 +410,81 @@ func upper(m map[string]string) map[string]string {
 		out[strings.ToUpper(k)] = v
 	}
 	return out
+}
+
+// recordStored publishes what the index of loc holds for backups named name.
+func (s *session) recordStored(ctx context.Context, m *daemon.Metrics, ix *index.Index, loc *store.Location, name, target string) {
+	if m == nil || ix == nil {
+		return
+	}
+	f, _, _, err := ix.Load(ctx)
+	if err != nil {
+		s.log.Debug("Could not read the index for metrics", "storage", loc.Display, "error", err)
+		return
+	}
+	m.SetStored(target, loc.Display, summarize(f.Live(name)))
+}
+
+// summarize describes live index entries, newest first.
+func summarize(live []index.Entry) daemon.Stored {
+	st := daemon.Stored{Count: len(live)}
+	for _, e := range live {
+		st.Bytes += e.Size
+	}
+	if len(live) > 0 {
+		st.Oldest = live[len(live)-1].CompletedAt
+	}
+	return st
+}
+
+// seedMetrics fills the metrics from the indexes before the first scheduled
+// run, so a restarted daemon reports the age of the last backup at once.
+func (s *session) seedMetrics(ctx context.Context, jobs []*config.Values, m *daemon.Metrics) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	for _, jv := range jobs {
+		s.seedFrom(ctx, m, jv, true)
+		if s.file == nil {
+			continue
+		}
+		for i, extra := range s.file.Storages {
+			if ev, err := jv.ForJob(fmt.Sprintf("storage-%d", i+1), upper(extra)); err == nil {
+				s.seedFrom(ctx, m, ev, false)
+			}
+		}
+	}
+}
+
+func (s *session) seedFrom(ctx context.Context, m *daemon.Metrics, v *config.Values, last bool) {
+	loc, err := store.Open(v)
+	if err != nil {
+		s.log.Debug("Metrics not seeded", "error", err)
+		return
+	}
+	defer func() { _ = loc.Close() }()
+	db := v.String(config.DBName)
+	ix, err := openIndex(s.app.Engine, loc, v, naming.Sanitize(db), db, s.log)
+	if err != nil || ix == nil {
+		return
+	}
+	f, _, exists, err := ix.Load(ctx)
+	if err != nil || !exists {
+		s.log.Debug("Metrics not seeded", "storage", loc.Display, "error", err)
+		return
+	}
+	byTarget := map[string][]index.Entry{}
+	for _, e := range f.Live("") {
+		t := e.DB
+		if t == "" {
+			t = e.BackupName
+		}
+		byTarget[t] = append(byTarget[t], e)
+	}
+	for t, live := range byTarget {
+		if last {
+			e := live[0]
+			m.Seed(t, e.CompletedAt, time.Duration(e.DurationMS)*time.Millisecond, e.Size, e.RawSize)
+		}
+		m.SetStored(t, loc.Display, summarize(live))
+	}
 }
