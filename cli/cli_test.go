@@ -185,3 +185,54 @@ func TestCompletedLineCarriesBytesAndSHA(t *testing.T) {
 		t.Fatalf("completed line lacks bytes/sha256:\n%s", out)
 	}
 }
+
+func TestTieredRetention(t *testing.T) {
+	store := t.TempDir()
+	t.Setenv("STORAGE_PATH", store)
+	t.Setenv("DB_NAME", "shop")
+	t.Setenv("HEALTH_FILE", filepath.Join(t.TempDir(), "h.json"))
+	t.Setenv("TEMPLATES_DIR", "")
+	fe := &enginetest.Fake{Size: 100}
+	for i := 0; i < 3; i++ {
+		if out, code := run(t, fe, "backup"); code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+	}
+	artifacts := func() int {
+		n := 0
+		ents, _ := os.ReadDir(store)
+		for _, e := range ents {
+			if strings.HasSuffix(e.Name(), ".sql.gz") {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Setenv("BACKUP_RETENTION_POLICY", "forever:daily")
+	out, code := run(t, fe, "prune", "--dry-run")
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if strings.Count(out, "Keep ") != 1 || strings.Count(out, "Would delete") != 2 || !strings.Contains(out, "a newer one kept") {
+		t.Fatalf("dry run output:\n%s", out)
+	}
+	if artifacts() != 3 {
+		t.Fatal("dry run deleted files")
+	}
+	if out, code := run(t, fe, "prune"); code != 0 || strings.Count(out, "Deleted shop") != 2 || artifacts() != 1 {
+		t.Fatalf("exit %d, %d left\n%s", code, artifacts(), out)
+	}
+
+	t.Setenv("BACKUP_RETENTION_COUNT", "5")
+	for _, cmd := range []string{"backup", "prune"} {
+		if out, code := run(t, fe, cmd); code != ExitConfig {
+			t.Fatalf("%s with POLICY and COUNT: exit %d\n%s", cmd, code, out)
+		}
+	}
+	t.Setenv("BACKUP_RETENTION_COUNT", "")
+	t.Setenv("BACKUP_RETENTION_POLICY", "1y:daily,30d:all")
+	if _, code := run(t, fe, "backup"); code != ExitConfig {
+		t.Fatalf("invalid policy: exit %d", code)
+	}
+}

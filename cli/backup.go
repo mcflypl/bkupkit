@@ -42,6 +42,7 @@ import (
 	"github.com/jkaninda/bkupkit/naming"
 	"github.com/jkaninda/bkupkit/notify"
 	"github.com/jkaninda/bkupkit/pipeline"
+	"github.com/jkaninda/bkupkit/retention"
 	"github.com/jkaninda/bkupkit/store"
 	gostorage "github.com/jkaninda/go-storage"
 	"github.com/spf13/cobra"
@@ -105,6 +106,9 @@ func (a *App) backupCmd() *cobra.Command {
 func (s *session) jobs() ([]*config.Values, string, error) {
 	schedule := s.v.String(config.CronExpression)
 	if s.file == nil || len(s.file.AllJobs()) == 0 {
+		if err := s.checkRetention(s.v); err != nil {
+			return nil, "", err
+		}
 		return []*config.Values{s.v}, schedule, nil
 	}
 	var out []*config.Values
@@ -112,6 +116,9 @@ func (s *session) jobs() ([]*config.Values, string, error) {
 		jv, err := s.v.ForJob(j.JobName(), j.Overrides())
 		if err != nil {
 			return nil, "", err
+		}
+		if err := s.checkRetention(jv); err != nil {
+			return nil, "", fmt.Errorf("job %s: %w", j.JobName(), err)
 		}
 		if js := jv.String(config.CronExpression); js != "" && schedule != "" && js != schedule {
 			s.log.Warn("Per-job cron expressions are not supported; the global schedule is used", "job", j.JobName(), "job_schedule", js, "schedule", schedule)
@@ -261,30 +268,70 @@ func (s *session) backupTarget(ctx context.Context, t engine.Target, multi bool)
 		return nil, nil, err
 	}
 	s.replicate(ctx, v, loc, br, name, t)
-	pruned := s.retention(ctx, v, loc, ix, name, false)
+	pruned, err := s.retention(ctx, v, loc, ix, name, false, nil)
+	if err != nil {
+		s.log.Warn("Retention failed", "error", err)
+	}
 	return br, pruned, nil
 }
 
-// retention applies the retention policy and returns the deleted file names.
-// Failures are warnings: the new backup is safe.
-func (s *session) retention(ctx context.Context, v *config.Values, loc *store.Location, ix *index.Index, name string, dryRun bool) []string {
-	p := index.Policy{
-		Days: v.Int(config.RetentionDays), Count: v.Int(config.RetentionCount), BackupName: name,
-		DryRun: dryRun, AdoptLegacy: v.Bool(config.RetentionAdoptLegacy),
+// errMixedRetention rejects a tiered policy next to the simple limits.
+var errMixedRetention = errors.New("BACKUP_RETENTION_POLICY cannot be combined with BACKUP_RETENTION_DAYS or BACKUP_RETENTION_COUNT")
+
+// retentionPolicy builds the retention policy of v for backups named name.
+func retentionPolicy(v *config.Values, name string) (index.Policy, error) {
+	tiers, err := retention.Parse(v.String(config.RetentionPolicy))
+	if err != nil {
+		return index.Policy{}, err
 	}
-	if !p.Active() {
+	p := index.Policy{
+		Days: v.Int(config.RetentionDays), Count: v.Int(config.RetentionCount), Tiers: tiers,
+		BackupName: name, AdoptLegacy: v.Bool(config.RetentionAdoptLegacy),
+	}
+	if len(tiers) > 0 && (p.Days > 0 || p.Count > 0) {
+		return index.Policy{}, errMixedRetention
+	}
+	return p, nil
+}
+
+// checkRetention validates the retention of a job and of its extra storages,
+// so that a daemon refuses to start rather than warn on every run.
+func (s *session) checkRetention(v *config.Values) error {
+	if _, err := retentionPolicy(v, ""); err != nil {
+		return withCode(ExitConfig, err)
+	}
+	if s.file == nil {
 		return nil
 	}
+	for i, extra := range s.file.Storages {
+		ev, err := v.ForJob(fmt.Sprintf("storage-%d", i+1), upper(extra))
+		if err == nil {
+			_, err = retentionPolicy(ev, "")
+		}
+		if err != nil {
+			return withCode(ExitConfig, fmt.Errorf("storage %d: %w", i+1, err))
+		}
+	}
+	return nil
+}
+
+// retention applies the retention policy and returns the deleted file names
+// (or those a dry run would delete). Callers treat failures as warnings: the
+// new backup is safe.
+func (s *session) retention(ctx context.Context, v *config.Values, loc *store.Location, ix *index.Index, name string, dryRun bool,
+	explain func(string, time.Time, retention.Decision)) ([]string, error) {
+	p, err := retentionPolicy(v, name)
+	if err != nil || !p.Active() {
+		return nil, err
+	}
+	p.DryRun, p.Explain = dryRun, explain
 	var files []string
 	if ix != nil {
 		deleted, err := ix.Prune(ctx, p)
 		for _, e := range deleted {
 			files = append(files, e.File)
 		}
-		if err != nil {
-			s.log.Warn("Retention failed", "error", err)
-		}
-		return files
+		return files, err
 	}
 	atRoot := strings.Trim(v.String(config.RemotePath), "/") == "" && loc.Kind != "local"
 	items, err := index.PrunePattern(ctx, loc, p, atRoot, v.Bool(config.RetentionAllowRoot), func(f string) {
@@ -293,10 +340,7 @@ func (s *session) retention(ctx context.Context, v *config.Values, loc *store.Lo
 	for _, it := range items {
 		files = append(files, it.Key)
 	}
-	if err != nil {
-		s.log.Warn("Retention failed", "error", err)
-	}
-	return files
+	return files, err
 }
 
 // replicate copies the new backup to the extra storages of the config file.
@@ -326,7 +370,8 @@ func (s *session) replicate(ctx context.Context, v *config.Values, src *store.Lo
 			if err != nil {
 				return err
 			}
-			if ix, _ := openIndex(s.app.Engine, dst, ev, name, t.Name, s.log); ix != nil {
+			ix, _ := openIndex(s.app.Engine, dst, ev, name, t.Name, s.log)
+			if ix != nil {
 				e := index.Entry{
 					File: br.File, Key: dst.Key(br.File), BackupName: name, DB: t.Name, Engine: s.app.Engine.Kind(),
 					Tool: s.app.Engine.Tool(), ToolVersion: s.app.Version, Status: index.StatusSuccess,
@@ -336,9 +381,9 @@ func (s *session) replicate(ctx context.Context, v *config.Values, src *store.Lo
 				if err := ix.Record(ctx, e); err != nil {
 					s.log.Warn("Copy stored but its index could not be updated", "storage", dst.Display, "error", err)
 				}
-				s.retention(ctx, ev, dst, ix, name, false)
-			} else {
-				s.retention(ctx, ev, dst, nil, name, false)
+			}
+			if _, err := s.retention(ctx, ev, dst, ix, name, false, nil); err != nil {
+				s.log.Warn("Retention failed", "storage", dst.Display, "error", err)
 			}
 			s.log.Info("Backup copied", "storage", dst.Kind, "location", dst.Display)
 			return nil

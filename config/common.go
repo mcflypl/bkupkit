@@ -24,6 +24,8 @@ SOFTWARE.
 
 package config
 
+import "github.com/jkaninda/bkupkit/retention"
+
 // Setting keys shared by all tools.
 const (
 	Storage                 = "STORAGE"
@@ -38,6 +40,7 @@ const (
 	RetentionCount          = "BACKUP_RETENTION_COUNT"
 	RetentionAllowRoot      = "BACKUP_RETENTION_ALLOW_ROOT"
 	RetentionAdoptLegacy    = "BACKUP_RETENTION_ADOPT_LEGACY"
+	RetentionPolicy         = "BACKUP_RETENTION_POLICY"
 	IndexEnabled            = "BACKUP_INDEX"
 	IndexName               = "BACKUP_INDEX_NAME"
 	ConfigFile              = "BACKUP_CONFIG_FILE"
@@ -193,6 +196,8 @@ func RegisterCommon(r *Registry) {
 		Setting{Key: RescueMode, Kind: Bool, Group: GroupDaemon, Usage: "Deprecated: runs always continue with the remaining targets after a failure"},
 		Setting{Key: RetentionDays, Kind: Int, Default: "0", Group: GroupRetention, Usage: "Delete backups older than N days (0 = keep)"},
 		Setting{Key: RetentionCount, Kind: Int, Default: "0", Group: GroupRetention, Usage: "Keep only the newest N backups (0 = no limit)"},
+		Setting{Key: RetentionPolicy, Group: GroupRetention, Check: checkRetentionPolicy,
+			Usage: "Tiered retention, e.g. 30d:all,1y:daily,forever:monthly (ages h/d/w/m/y; grains all, hourly, daily, weekly, monthly, yearly); replaces DAYS and COUNT"},
 		Setting{Key: RetentionAllowRoot, Kind: Bool, Group: GroupRetention, Usage: "Allow pattern-based retention at the storage root (index disabled)"},
 		Setting{Key: RetentionAdoptLegacy, Kind: Bool, Group: GroupRetention, Usage: "Import pre-index backups matching this tool's naming into the index"},
 		Setting{Key: IndexEnabled, Kind: Bool, Default: "true", Group: GroupRetention, Usage: "Keep the backup index file and per-backup .meta.json sidecars"},
@@ -323,4 +328,9 @@ func RegisterDatabase(r *Registry, defaultPort string) {
 		Setting{Key: TargetDBSSL, Group: GroupDatabase, Usage: "migrate: target TLS mode"},
 		Setting{Key: TargetDBSSLCA, Group: GroupDatabase, Usage: "migrate: target CA certificate file"},
 	)
+}
+
+func checkRetentionPolicy(s string) error {
+	_, err := retention.Parse(s)
+	return err
 }

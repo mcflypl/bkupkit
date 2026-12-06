@@ -42,6 +42,7 @@ import (
 	"github.com/jkaninda/bkupkit/logx"
 	"github.com/jkaninda/bkupkit/naming"
 	"github.com/jkaninda/bkupkit/pipeline"
+	"github.com/jkaninda/bkupkit/retention"
 	"github.com/jkaninda/bkupkit/store"
 	gostorage "github.com/jkaninda/go-storage"
 	"github.com/spf13/cobra"
@@ -278,7 +279,7 @@ func (a *App) pruneCmd() *cobra.Command {
 	var dryRun bool
 	c := &cobra.Command{
 		Use:   "prune",
-		Short: "Apply the retention policy (BACKUP_RETENTION_DAYS / BACKUP_RETENTION_COUNT)",
+		Short: "Apply the retention policy (BACKUP_RETENTION_POLICY, or BACKUP_RETENTION_DAYS / BACKUP_RETENTION_COUNT)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := a.load(cmd)
@@ -290,20 +291,32 @@ func (a *App) pruneCmd() *cobra.Command {
 				return err
 			}
 			defer func() { _ = loc.Close() }()
-			if t.Values.Int(config.RetentionDays) <= 0 && t.Values.Int(config.RetentionCount) <= 0 {
-				return withCode(ExitConfig, errors.New("set BACKUP_RETENTION_DAYS and/or BACKUP_RETENTION_COUNT"))
-			}
 			name, _ := backupName(t, false)
-			files := s.retention(cmd.Context(), t.Values, loc, ix, name, dryRun)
-			verb := "Deleted"
-			if dryRun {
-				verb = "Would delete"
+			p, err := retentionPolicy(t.Values, name)
+			if err != nil {
+				return withCode(ExitConfig, err)
 			}
-			for _, f := range files {
-				_, _ = fmt.Fprintf(a.Out, "%s %s\n", verb, f)
+			if !p.Active() {
+				return withCode(ExitConfig, errors.New("set BACKUP_RETENTION_POLICY, or BACKUP_RETENTION_DAYS and/or BACKUP_RETENTION_COUNT"))
+			}
+			var explain func(string, time.Time, retention.Decision)
+			if dryRun {
+				explain = func(file string, at time.Time, d retention.Decision) {
+					verb := "Keep        "
+					if !d.Keep {
+						verb = "Would delete"
+					}
+					_, _ = fmt.Fprintf(a.Out, "%s %s  %s  (%s)\n", verb, at.Local().Format("2006-01-02 15:04"), file, d.Reason)
+				}
+			}
+			files, err := s.retention(cmd.Context(), t.Values, loc, ix, name, dryRun, explain)
+			if !dryRun {
+				for _, f := range files {
+					_, _ = fmt.Fprintf(a.Out, "Deleted %s\n", f)
+				}
 			}
 			s.log.Info("Retention applied", "deleted", len(files), "dry_run", dryRun)
-			return nil
+			return err
 		},
 	}
 	c.Flags().BoolVar(&dryRun, "dry-run", false, "Only show what would be deleted")

@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/jkaninda/bkupkit/naming"
+	"github.com/jkaninda/bkupkit/retention"
 	"github.com/jkaninda/bkupkit/store"
 	gostorage "github.com/jkaninda/go-storage"
 )
@@ -42,26 +43,54 @@ import (
 type Policy struct {
 	Days  int // delete backups older than Days (0 = no age limit)
 	Count int // keep only the newest Count (0 = no count limit)
+	// Tiers, when set, is used instead of Days and Count.
+	Tiers retention.Policy
 	// BackupName limits retention to one backup name ("" = every entry of the index).
 	BackupName  string
 	DryRun      bool
 	AdoptLegacy bool
+	// Explain, when set, receives the verdict on every backup considered.
+	Explain func(file string, at time.Time, d retention.Decision)
 }
 
 // Active reports whether the policy deletes anything at all.
-func (p Policy) Active() bool { return p.Days > 0 || p.Count > 0 }
+func (p Policy) Active() bool { return p.Days > 0 || p.Count > 0 || len(p.Tiers) > 0 }
 
-// select returns the entries to delete. items must be sorted newest first; the
-// newest is always kept.
-func selectExpired[T any](items []T, when func(T) time.Time, p Policy, now time.Time) []T {
-	var out []T
+// decide judges items sorted newest first; the newest is always kept.
+func (p Policy) decide(times []time.Time, now time.Time) []retention.Decision {
+	if len(p.Tiers) > 0 {
+		return p.Tiers.Decide(times, now, time.Local)
+	}
 	cutoff := now.AddDate(0, 0, -p.Days)
-	for i, it := range items {
-		if i == 0 {
-			continue
+	out := make([]retention.Decision, len(times))
+	for i, at := range times {
+		switch {
+		case i == 0:
+			out[i] = retention.Decision{Keep: true, Reason: "newest"}
+		case p.Count > 0 && i >= p.Count:
+			out[i] = retention.Decision{Reason: fmt.Sprintf("beyond the newest %d", p.Count)}
+		case p.Days > 0 && at.Before(cutoff):
+			out[i] = retention.Decision{Reason: fmt.Sprintf("older than %d days", p.Days)}
+		default:
+			out[i] = retention.Decision{Keep: true, Reason: "within the limits"}
 		}
-		if (p.Count > 0 && i >= p.Count) || (p.Days > 0 && when(it).Before(cutoff)) {
-			out = append(out, it)
+	}
+	return out
+}
+
+// selectExpired returns the items to delete. items must be sorted newest first.
+func selectExpired[T any](items []T, when func(T) time.Time, name func(T) string, p Policy, now time.Time) []T {
+	times := make([]time.Time, len(items))
+	for i, it := range items {
+		times[i] = when(it)
+	}
+	var out []T
+	for i, d := range p.decide(times, now) {
+		if p.Explain != nil {
+			p.Explain(name(items[i]), times[i], d)
+		}
+		if !d.Keep {
+			out = append(out, items[i])
 		}
 	}
 	return out
@@ -83,7 +112,8 @@ func (ix *Index) Prune(ctx context.Context, p Policy) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	expired := selectExpired(f.Live(p.BackupName), func(e Entry) time.Time { return e.CompletedAt }, p, ix.Now())
+	expired := selectExpired(f.Live(p.BackupName), func(e Entry) time.Time { return e.CompletedAt },
+		func(e Entry) string { return e.File }, p, ix.Now())
 	if p.DryRun || len(expired) == 0 {
 		return expired, nil
 	}
@@ -207,7 +237,7 @@ func PrunePattern(ctx context.Context, loc *store.Location, p Policy, atRoot, al
 		return it.ModifiedTime
 	}
 	sort.SliceStable(mine, func(i, j int) bool { return when(mine[i]).After(when(mine[j])) })
-	expired := selectExpired(mine, when, p, time.Now())
+	expired := selectExpired(mine, when, func(it gostorage.Item) string { return path.Base(it.Key) }, p, time.Now())
 	if p.DryRun {
 		return expired, nil
 	}

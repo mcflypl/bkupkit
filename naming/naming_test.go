@@ -85,3 +85,17 @@ func TestIndexNames(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestTimeOfReadsTheWallClockOfTheWriter(t *testing.T) {
+	warsaw, err := time.LoadLocation("Europe/Warsaw")
+	if err != nil {
+		t.Skip("no tzdata:", err)
+	}
+	saved := time.Local
+	time.Local = warsaw
+	defer func() { time.Local = saved }()
+	tm, ok := TimeOf("shop_20261206_233000.sql.gz")
+	if !ok || !tm.Equal(time.Date(2026, 12, 6, 23, 30, 0, 0, warsaw)) {
+		t.Fatal(tm)
+	}
+}

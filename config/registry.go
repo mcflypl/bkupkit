@@ -102,6 +102,8 @@ type Setting struct {
 	Commands []string
 	Group    string
 	Usage    string
+	// Check validates a non-empty value beyond its Kind and Enum.
+	Check func(string) error
 }
 
 // Registry holds all settings of a tool.
@@ -443,6 +445,11 @@ func normalize(s *Setting, raw string) (string, error) {
 			}
 		}
 		return "", fmt.Errorf("must be one of %s, got %q", strings.Join(s.Enum, "|"), raw)
+	}
+	if s.Check != nil {
+		if err := s.Check(raw); err != nil {
+			return "", err
+		}
 	}
 	return raw, nil
 }

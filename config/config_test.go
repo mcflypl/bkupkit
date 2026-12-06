@@ -220,3 +220,27 @@ func TestForJobOlderNames(t *testing.T) {
 		}
 	}
 }
+
+func TestRetentionPolicySetting(t *testing.T) {
+	r := testRegistry()
+	if _, err := r.Resolve(ResolveOptions{Env: MapEnv{RetentionPolicy: "1y:daily,30d:all"}}); err == nil {
+		t.Fatal("tiers out of order accepted")
+	}
+	v, err := r.Resolve(ResolveOptions{Env: MapEnv{RetentionPolicy: "30d:all,forever:monthly"}})
+	if err != nil || v.String(RetentionPolicy) != "30d:all,forever:monthly" {
+		t.Fatalf("%v %q", err, v.String(RetentionPolicy))
+	}
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	_ = os.WriteFile(p, []byte(`databases:
+  - name: shop
+    retentionPolicy: "7d:all,forever:weekly"
+`), 0o600)
+	f, err := LoadFile(p, MapEnv{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jv, err := v.ForJob("shop", f.AllJobs()[0].Overrides())
+	if err != nil || jv.String(RetentionPolicy) != "7d:all,forever:weekly" {
+		t.Fatalf("%v %q", err, jv.String(RetentionPolicy))
+	}
+}

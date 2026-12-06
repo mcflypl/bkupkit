@@ -37,22 +37,24 @@ import (
 // FileJob is one entry of a YAML config file. The named fields are the legacy
 // pg-bkup / mysql-bkup format; Env can set any other setting by key.
 type FileJob struct {
-	Name           string            `yaml:"name"`
-	Host           string            `yaml:"host"`
-	Port           string            `yaml:"port"`
-	User           string            `yaml:"user"`
-	Username       string            `yaml:"username"`
-	Password       string            `yaml:"password"`
-	Path           string            `yaml:"path"`
-	SSLMode        string            `yaml:"sslMode"`
-	AuthDatabase   string            `yaml:"authDatabase"`
-	Source         string            `yaml:"source"` // volume-bkup: directory to back up
-	BackupName     string            `yaml:"backupName"`
-	CronExpression string            `yaml:"cronExpression"`
-	RetentionDays  *int              `yaml:"retentionDays"`
-	RetentionCount *int              `yaml:"retentionCount"`
-	Storage        string            `yaml:"storage"`
-	Env            map[string]string `yaml:"env"`
+	Name           string `yaml:"name"`
+	Host           string `yaml:"host"`
+	Port           string `yaml:"port"`
+	User           string `yaml:"user"`
+	Username       string `yaml:"username"`
+	Password       string `yaml:"password"`
+	Path           string `yaml:"path"`
+	SSLMode        string `yaml:"sslMode"`
+	AuthDatabase   string `yaml:"authDatabase"`
+	Source         string `yaml:"source"` // volume-bkup: directory to back up
+	BackupName     string `yaml:"backupName"`
+	CronExpression string `yaml:"cronExpression"`
+	RetentionDays  *int   `yaml:"retentionDays"`
+	RetentionCount *int   `yaml:"retentionCount"`
+	// RetentionPolicy is BACKUP_RETENTION_POLICY for this job.
+	RetentionPolicy string            `yaml:"retentionPolicy"`
+	Storage         string            `yaml:"storage"`
+	Env             map[string]string `yaml:"env"`
 }
 
 // File is a parsed YAML config file.
@@ -153,6 +155,7 @@ func (j FileJob) Overrides() map[string]string {
 	set(BackupName, j.BackupName)
 	set(CronExpression, j.CronExpression)
 	set(Storage, j.Storage)
+	set(RetentionPolicy, j.RetentionPolicy)
 	if j.RetentionDays != nil {
 		m[RetentionDays] = strconv.Itoa(*j.RetentionDays)
 	}

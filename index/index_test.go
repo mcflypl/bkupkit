@@ -35,6 +35,7 @@ import (
 
 	"github.com/jkaninda/bkupkit/config"
 	"github.com/jkaninda/bkupkit/index"
+	"github.com/jkaninda/bkupkit/retention"
 	"github.com/jkaninda/bkupkit/store"
 )
 
@@ -184,5 +185,65 @@ func TestAdoptLegacy(t *testing.T) {
 	n, err := ix.Adopt(ctx, "shop", false)
 	if err != nil || n != 2 {
 		t.Fatalf("adopted %d, %v", n, err)
+	}
+}
+
+func TestPruneTieredPolicy(t *testing.T) {
+	dir := t.TempDir()
+	l := loc(t, dir)
+	ctx := context.Background()
+	ix := index.New(l, "shop-metadata.json", "t", nil)
+	now := time.Now()
+	ix.Now = func() time.Time { return now }
+	// Two backups a day for 20 days.
+	for d := 0; d < 20; d++ {
+		for _, h := range []int{0, 12} {
+			at := now.AddDate(0, 0, -d).Add(-time.Duration(h) * time.Hour)
+			f := fmt.Sprintf("shop_%s.sql.gz", at.Format("20060102_150405"))
+			touch(t, dir, f)
+			if err := ix.Record(ctx, entry(f, "shop", at)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	tiers, err := retention.Parse("3d:all,forever:weekly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	explained := 0
+	deleted, err := ix.Prune(ctx, index.Policy{Tiers: tiers, BackupName: "shop",
+		Explain: func(string, time.Time, retention.Decision) { explained++ }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explained != 40 {
+		t.Fatalf("explained %d of 40", explained)
+	}
+	f, _, _, err := ix.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := f.Live("shop")
+	if len(live)+len(deleted) != 40 {
+		t.Fatalf("live %d + deleted %d", len(live), len(deleted))
+	}
+	weeks := map[string]bool{}
+	for _, e := range live {
+		if e.CompletedAt.Before(now.AddDate(0, 0, -3)) {
+			y, w := e.CompletedAt.ISOWeek()
+			key := fmt.Sprint(y, w)
+			if weeks[key] {
+				t.Errorf("two backups kept in week %s", key)
+			}
+			weeks[key] = true
+		}
+		if _, err := os.Stat(filepath.Join(dir, "b", e.File)); err != nil {
+			t.Errorf("live %s missing", e.File)
+		}
+	}
+	for _, e := range deleted {
+		if _, err := os.Stat(filepath.Join(dir, "b", e.File)); !os.IsNotExist(err) {
+			t.Errorf("deleted %s still on disk", e.File)
+		}
 	}
 }

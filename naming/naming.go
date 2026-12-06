@@ -126,7 +126,8 @@ func TimeOf(file string) (time.Time, bool) {
 	if m == nil {
 		return time.Time{}, false
 	}
-	t, err := time.Parse(TimeLayout, m[1])
+	// Names carry the wall clock of the process that wrote them.
+	t, err := time.ParseInLocation(TimeLayout, m[1], time.Local)
 	return t, err == nil
 }
 
