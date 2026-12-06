@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -66,5 +67,56 @@ func TestRunsFeedMetricsAndRestartSeedsThem(t *testing.T) {
 	}
 	if !strings.Contains(body, `bkup_stored_backups{target="shop",storage="`+storage+`"} 1`) {
 		t.Errorf("stored not seeded:\n%s", body)
+	}
+}
+
+func TestSeedingSkipsDatabasesNoLongerBackedUp(t *testing.T) {
+	store := t.TempDir()
+	t.Setenv("STORAGE_PATH", store)
+	t.Setenv("TEMPLATES_DIR", "")
+	fe := &enginetest.Fake{Size: 100}
+	for _, db := range []string{"shop", "old"} {
+		if out, code := run(t, fe, "backup", "-d", db); code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+	}
+	t.Setenv("DB_NAME", "shop")
+	var out bytes.Buffer
+	a := &App{Engine: fe, Version: "test", Out: &out}
+	cmd, _, _ := a.Command().Find([]string{"backup"})
+	cmd.SetContext(context.Background())
+	s, err := a.load(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, _, _ := s.jobs()
+	m := daemon.NewMetrics()
+	s.seedMetrics(context.Background(), jobs, m)
+	body := scrape(m)
+	if !strings.Contains(body, `target="shop"`) || strings.Contains(body, `target="old"`) {
+		t.Errorf("seeded:\n%s", body)
+	}
+}
+
+func TestExtraStorageErrors(t *testing.T) {
+	store := t.TempDir()
+	t.Setenv("STORAGE_PATH", store)
+	t.Setenv("DB_NAME", "shop")
+	t.Setenv("TEMPLATES_DIR", "")
+	cfg := filepath.Join(t.TempDir(), "config.yaml")
+	write := func(s string) {
+		if err := os.WriteFile(cfg, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fe := &enginetest.Fake{Size: 100}
+	// A broken copy target still lets the main backup run.
+	write("storages:\n  - storage: dropbox\n")
+	if out, code := run(t, fe, "backup", "-c", cfg); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	write("storages:\n  - storage: local\n    storage_path: " + t.TempDir() + "\n    backup_retention_policy: \"1y:daily,7d:all\"\n")
+	if out, code := run(t, fe, "backup", "-c", cfg); code != ExitConfig {
+		t.Fatalf("invalid extra policy: exit %d\n%s", code, out)
 	}
 }

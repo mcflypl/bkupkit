@@ -190,3 +190,56 @@ func TestDecideWeeklyUsesISOWeeks(t *testing.T) {
 		t.Errorf("reason %q", ds[2].Reason)
 	}
 }
+
+func TestMonthCutoffClampsToShorterMonths(t *testing.T) {
+	cases := map[string]string{
+		"2027-03-31": "2027-02-28",
+		"2027-03-30": "2027-02-28",
+		"2027-03-29": "2027-02-28",
+		"2027-03-28": "2027-02-28",
+		"2027-03-27": "2027-02-27",
+		"2027-04-01": "2027-03-01",
+		"2027-01-31": "2026-12-31",
+	}
+	for now, want := range cases {
+		n, _ := time.Parse("2006-01-02", now)
+		if got := (Age{N: 1, Unit: 'm'}).Cutoff(n).Format("2006-01-02"); got != want {
+			t.Errorf("1m before %s = %s, want %s", now, got, want)
+		}
+	}
+	leap, _ := time.Parse("2006-01-02", "2028-02-29")
+	if got := (Age{N: 1, Unit: 'y'}).Cutoff(leap).Format("2006-01-02"); got != "2027-02-28" {
+		t.Errorf("1y before 2028-02-29 = %s", got)
+	}
+}
+
+func TestParseRejectsOverflowingAges(t *testing.T) {
+	for _, in := range []string{"9000000h:all", "1001y:all", "1000y:all,30000w:daily", "99999999999999999999d:all"} {
+		if _, err := Parse(in); err == nil {
+			t.Errorf("Parse(%q) accepted", in)
+		}
+	}
+	if _, err := Parse("1000y:monthly"); err != nil {
+		t.Error(err)
+	}
+	now := time.Now()
+	p, err := Parse("2600000h:all,400y:daily")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := p[0].Age.Cutoff(now); !c.Before(now.AddDate(-290, 0, 0)) {
+		t.Errorf("2600000h cutoff %s", c)
+	}
+}
+
+func TestHourlyKeepsBothRepeatedHoursAtFallBack(t *testing.T) {
+	loc := warsaw(t)
+	// 02:00-02:59 happens twice on 25 October 2026 in Warsaw.
+	first := time.Date(2026, 10, 25, 0, 30, 0, 0, time.UTC)  // 02:30 CEST
+	second := time.Date(2026, 10, 25, 1, 30, 0, 0, time.UTC) // 02:30 CET
+	p, _ := Parse("forever:hourly")
+	ds := p.Decide([]time.Time{second, first}, second.Add(time.Hour), loc)
+	if !ds[0].Keep || !ds[1].Keep {
+		t.Errorf("%+v", ds)
+	}
+}

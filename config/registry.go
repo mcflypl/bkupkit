@@ -241,6 +241,7 @@ func (m MapEnv) ReadFile(path string) ([]byte, error) { return os.ReadFile(path)
 type entry struct {
 	value  string
 	source string
+	perJob bool // from a job override or a KEY_<JOB> variable
 }
 
 // Values is a resolved configuration.
@@ -272,12 +273,12 @@ func (r *Registry) Resolve(o ResolveOptions) (*Values, error) {
 	v := &Values{reg: r, env: o.Env, flags: o.Flags, file: o.File, vals: map[string]entry{}}
 	var errs []string
 	for _, s := range r.All() {
-		val, src, err := v.resolveOne(s, nil, "")
+		val, src, _, err := v.resolveOne(s, nil, "")
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue
 		}
-		v.vals[s.Key] = entry{val, src}
+		v.vals[s.Key] = entry{value: val, source: src}
 	}
 	if len(errs) > 0 {
 		return v, fmt.Errorf("invalid configuration:\n  %s", strings.Join(errs, "\n  "))
@@ -287,16 +288,21 @@ func (r *Registry) Resolve(o ResolveOptions) (*Values, error) {
 
 // ForJob returns a copy of v with per-job values applied: explicit overrides
 // (from a YAML job entry) and KEY_<JOB> / <JOB>_KEY environment variables.
+// Called on the values of a job (for one of its extra storages), the job's own
+// values of settings outside the storage groups carry over unless overridden.
 func (v *Values) ForJob(job string, overrides map[string]string) (*Values, error) {
 	nv := &Values{reg: v.reg, env: v.env, flags: v.flags, file: v.file, vals: map[string]entry{}, Job: job, Command: v.Command}
 	var errs []string
 	for _, s := range v.reg.All() {
-		val, src, err := nv.resolveOne(s, overrides, job)
+		val, src, perJob, err := nv.resolveOne(s, overrides, job)
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue
 		}
-		nv.vals[s.Key] = entry{val, src}
+		nv.vals[s.Key] = entry{value: val, source: src, perJob: perJob}
+		if parent := v.vals[s.Key]; parent.perJob && !perJob && !strings.HasPrefix(s.Group, GroupStorage) {
+			nv.vals[s.Key] = parent
+		}
 	}
 	// Keep values set programmatically on the parent.
 	for k, e := range v.vals {
@@ -324,29 +330,29 @@ func jobKey(job string) string {
 	return b.String()
 }
 
-func (v *Values) resolveOne(s *Setting, overrides map[string]string, job string) (string, string, error) {
-	raw, src, err := v.lookup(s, overrides, job)
+func (v *Values) resolveOne(s *Setting, overrides map[string]string, job string) (string, string, bool, error) {
+	raw, src, perJob, err := v.lookup(s, overrides, job)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	norm, err := normalize(s, raw)
 	if err != nil {
-		return "", "", fmt.Errorf("%s (from %s): %w", s.Key, src, err)
+		return "", "", false, fmt.Errorf("%s (from %s): %w", s.Key, src, err)
 	}
-	return norm, src, nil
+	return norm, src, perJob, nil
 }
 
-func (v *Values) lookup(s *Setting, overrides map[string]string, job string) (string, string, error) {
+func (v *Values) lookup(s *Setting, overrides map[string]string, job string) (string, string, bool, error) {
 	if v.flags != nil && s.Flag != "" {
 		for _, name := range append([]string{s.Flag}, s.FlagAliases...) {
 			if f := v.flags.Lookup(name); f != nil && f.Changed {
-				return f.Value.String(), "flag --" + name, nil
+				return f.Value.String(), "flag --" + name, false, nil
 			}
 		}
 	}
 	if job != "" {
 		if val, ok := overrides[s.Key]; ok && strings.TrimSpace(val) != "" {
-			return strings.TrimSpace(val), "config file (" + job + ")", nil
+			return strings.TrimSpace(val), "config file (" + job + ")", true, nil
 		}
 		jk := jobKey(job)
 		// Older names count too: 1.x configs use DB_USERNAME_<JOB> / <JOB>_DB_USERNAME.
@@ -356,31 +362,31 @@ func (v *Values) lookup(s *Setting, overrides map[string]string, job string) (st
 					if i > 0 && i <= len(s.Aliases) {
 						v.warn(fmt.Sprintf("%s is deprecated, use %s", name, s.Key+"_"+jk))
 					}
-					return val, "env " + name, nil
+					return val, "env " + name, true, nil
 				}
 			}
 		}
 	}
 	if val, src, ok, err := v.fromEnv(s, s.Key); ok || err != nil {
-		return val, src, err
+		return val, src, false, err
 	}
 	for _, a := range s.Aliases {
 		if val, src, ok, err := v.fromEnv(s, a); ok || err != nil {
 			if ok {
 				v.warn(fmt.Sprintf("%s is deprecated, use %s", a, s.Key))
 			}
-			return val, src, err
+			return val, src, false, err
 		}
 	}
 	for _, a := range s.Compat {
 		if val, src, ok, err := v.fromEnv(s, a); ok || err != nil {
-			return val, src, err
+			return val, src, false, err
 		}
 	}
 	if val, ok := v.file[s.Key]; ok && strings.TrimSpace(val) != "" {
-		return strings.TrimSpace(val), "config file", nil
+		return strings.TrimSpace(val), "config file", false, nil
 	}
-	return s.Default, "default", nil
+	return s.Default, "default", false, nil
 }
 
 func (v *Values) fromEnv(s *Setting, name string) (string, string, bool, error) {
@@ -414,7 +420,7 @@ func normalize(s *Setting, raw string) (string, error) {
 	}
 	// Compose list syntax (- KEY="false") passes the quotes through; accept
 	// them for typed values. Free strings and secrets are left untouched.
-	if s.Kind != String || len(s.Enum) > 0 {
+	if s.Kind != String || len(s.Enum) > 0 || s.Check != nil {
 		raw = unquote(raw)
 	}
 	switch s.Kind {
@@ -581,7 +587,7 @@ func SplitList(s string) []string {
 
 // Set assigns a value programmatically.
 func (v *Values) Set(key, value string) {
-	v.vals[key] = entry{value, "set"}
+	v.vals[key] = entry{value: value, source: "set"}
 }
 
 // Require returns one error naming every missing key.

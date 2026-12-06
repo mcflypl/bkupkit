@@ -81,7 +81,9 @@ func (a *App) backupCmd() *cobra.Command {
 				}
 				metrics := daemon.NewMetrics()
 				metrics.SetBuild(a.Engine.Tool(), a.Version)
-				s.seedMetrics(cmd.Context(), jobs, metrics)
+				if s.v.Has(config.MetricsAddr) {
+					s.seedMetrics(cmd.Context(), jobs, metrics)
+				}
 				return daemon.Start(cmd.Context(), daemon.Options{
 					Schedule:    schedule,
 					RunOnStart:  s.v.Bool(config.RunOnStart),
@@ -309,11 +311,18 @@ func (s *session) checkRetention(v *config.Values) error {
 		return nil
 	}
 	for i, extra := range s.file.Storages {
-		ev, err := v.ForJob(fmt.Sprintf("storage-%d", i+1), upper(extra))
-		if err == nil {
-			_, err = retentionPolicy(ev, "")
+		if p, ok := upper(extra)[config.RetentionPolicy]; ok {
+			if _, err := retention.Parse(p); err != nil {
+				return withCode(ExitConfig, fmt.Errorf("storage %d: %w", i+1, err))
+			}
 		}
+		// Other invalid settings of an extra storage only cost its copy,
+		// which replicate reports on every run.
+		ev, err := v.ForJob(fmt.Sprintf("storage-%d", i+1), upper(extra))
 		if err != nil {
+			continue
+		}
+		if _, err := retentionPolicy(ev, ""); err != nil {
 			return withCode(ExitConfig, fmt.Errorf("storage %d: %w", i+1, err))
 		}
 	}
@@ -354,15 +363,17 @@ func (s *session) replicate(ctx context.Context, v *config.Values, src *store.Lo
 		return
 	}
 	for i, extra := range s.file.Storages {
-		ev, err := v.ForJob(fmt.Sprintf("storage-%d", i+1), upper(extra))
+		label := fmt.Sprintf("storage-%d", i+1)
+		ev, err := v.ForJob(label, upper(extra))
 		if err != nil {
 			s.log.Warn("Invalid extra storage", "storage", i+1, "error", err)
+			m.CopyFailed(label)
 			continue
 		}
 		dst, err := store.Open(ev)
 		if err != nil {
 			s.log.Warn("Could not open extra storage", "storage", i+1, "error", err)
-			m.CopyFailed(fmt.Sprintf("storage-%d", i+1))
+			m.CopyFailed(label)
 			continue
 		}
 		err = func() error {
@@ -399,7 +410,7 @@ func (s *session) replicate(ctx context.Context, v *config.Values, src *store.Lo
 		}()
 		if err != nil {
 			s.log.Warn("Could not copy the backup to an extra storage", "storage", dst.Display, "error", err)
-			m.CopyFailed(dst.Display)
+			m.CopyFailed(label)
 		}
 	}
 }
@@ -456,14 +467,19 @@ func (s *session) seedMetrics(ctx context.Context, jobs []*config.Values, m *dae
 }
 
 func (s *session) seedFrom(ctx context.Context, m *daemon.Metrics, v *config.Values, last bool) {
+	db := v.String(config.DBName)
+	every := v.Bool(config.AllDatabases) || v.Bool(config.AllInOne)
+	if db == "" && !every {
+		return
+	}
 	loc, err := store.Open(v)
 	if err != nil {
 		s.log.Debug("Metrics not seeded", "error", err)
 		return
 	}
 	defer func() { _ = loc.Close() }()
-	db := v.String(config.DBName)
-	ix, err := openIndex(s.app.Engine, loc, v, naming.Sanitize(db), db, s.log)
+	name, _ := backupName(engine.Target{Name: db, Values: v}, false)
+	ix, err := openIndex(s.app.Engine, loc, v, name, db, s.log)
 	if err != nil || ix == nil {
 		return
 	}
@@ -472,13 +488,16 @@ func (s *session) seedFrom(ctx context.Context, m *daemon.Metrics, v *config.Val
 		s.log.Debug("Metrics not seeded", "storage", loc.Display, "error", err)
 		return
 	}
+	// Only the targets this job backs up: an index may still hold the
+	// backups of a dropped database, whose age would trip freshness alerts.
 	byTarget := map[string][]index.Entry{}
 	for _, e := range f.Live("") {
-		t := e.DB
-		if t == "" {
-			t = e.BackupName
+		switch {
+		case every && e.DB != "":
+			byTarget[e.DB] = append(byTarget[e.DB], e)
+		case !every && (e.DB == db || e.DB == "" && e.BackupName == name):
+			byTarget[db] = append(byTarget[db], e)
 		}
-		byTarget[t] = append(byTarget[t], e)
 	}
 	for t, live := range byTarget {
 		if last {

@@ -244,3 +244,43 @@ func TestRetentionPolicySetting(t *testing.T) {
 		t.Fatalf("%v %q", err, jv.String(RetentionPolicy))
 	}
 }
+
+func TestExtraStorageInheritsTheJobsSettings(t *testing.T) {
+	r := testRegistry()
+	v, err := r.Resolve(ResolveOptions{Env: MapEnv{RetentionPolicy: "7d:all", RemotePath: "global", "BACKUP_RETENTION_POLICY_BLOG": "1d:all"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shop, err := v.ForJob("shop", map[string]string{RetentionPolicy: "30d:all,forever:monthly", RemotePath: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, err := shop.ForJob("storage-1", map[string]string{Storage: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := extra.String(RetentionPolicy); got != "30d:all,forever:monthly" {
+		t.Errorf("extra storage policy %q, want the job's", got)
+	}
+	if got := extra.String(RemotePath); got != "global" {
+		t.Errorf("storage settings must not carry over, REMOTE_PATH = %q", got)
+	}
+	own, _ := shop.ForJob("storage-2", map[string]string{RetentionPolicy: "3d:all"})
+	if got := own.String(RetentionPolicy); got != "3d:all" {
+		t.Errorf("own policy %q", got)
+	}
+	blog, _ := v.ForJob("blog", nil)
+	if got, _ := blog.ForJob("storage-1", nil); got.String(RetentionPolicy) != "1d:all" {
+		t.Errorf("job env variable not inherited: %q", got.String(RetentionPolicy))
+	}
+	if top, _ := v.ForJob("storage-1", nil); top.String(RetentionPolicy) != "7d:all" {
+		t.Errorf("without a job: %q", top.String(RetentionPolicy))
+	}
+}
+
+func TestQuotedRetentionPolicy(t *testing.T) {
+	v, err := testRegistry().Resolve(ResolveOptions{Env: MapEnv{RetentionPolicy: `"30d:all,1y:daily"`}})
+	if err != nil || v.String(RetentionPolicy) != "30d:all,1y:daily" {
+		t.Fatalf("%v %q", err, v.String(RetentionPolicy))
+	}
+}

@@ -94,7 +94,7 @@ Each storage directory holds an index file, `BACKUP_INDEX_NAME` (default `{tool}
 BACKUP_RETENTION_POLICY=30d:all,1y:daily,5y:monthly,forever:yearly
 ```
 
-Ages are `N` followed by `h`, `d`, `w`, `m` (calendar months) or `y`, and `forever` for a last tier without limit; without it, backups older than the last age are deleted. Grains are `all`, `hourly`, `daily`, `weekly` (ISO weeks), `monthly` and `yearly`, in the time zone of the process (`TZ`). Tiers must grow older and may not keep more than a younger one. A YAML job takes `retentionPolicy:`, an extra storage `backup_retention_policy:`. `prune --dry-run` lists every backup with the tier that keeps or drops it.
+Ages are `N` followed by `h`, `d`, `w`, `m` (calendar months) or `y`, and `forever` for a last tier without limit; without it, backups older than the last age are deleted. Grains are `all`, `hourly`, `daily`, `weekly` (ISO weeks), `monthly` and `yearly`, in the time zone of the process (`TZ`). Tiers must grow older and may not keep more than a younger one. A YAML job takes `retentionPolicy:`, an extra storage `backup_retention_policy:`; an extra storage without one follows the job it copies. `prune --dry-run` lists every backup with the tier that keeps or drops it.
 
 ## Metrics
 

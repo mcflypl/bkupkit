@@ -37,7 +37,8 @@ func (g Grain) String() string { return grainNames[g] }
 func (g Grain) bucket(t time.Time) string {
 	switch g {
 	case Hourly:
-		return t.Format("2006-01-02T15h")
+		// The offset keeps apart the two hours a DST fall-back repeats.
+		return t.Format("2006-01-02T15h-07")
 	case Daily:
 		return t.Format("2006-01-02")
 	case Weekly:
@@ -71,24 +72,35 @@ func (a Age) String() string {
 func (a Age) Cutoff(now time.Time) time.Time {
 	switch a.Unit {
 	case 'h':
-		return now.Add(-time.Duration(a.N) * time.Hour)
+		return now.AddDate(0, 0, -a.N/24).Add(-time.Duration(a.N%24) * time.Hour)
 	case 'd':
 		return now.AddDate(0, 0, -a.N)
 	case 'w':
 		return now.AddDate(0, 0, -7*a.N)
 	case 'm':
-		return now.AddDate(0, -a.N, 0)
+		return monthsBack(now, a.N)
 	case 'y':
-		return now.AddDate(-a.N, 0, 0)
+		return monthsBack(now, 12*a.N)
 	}
 	return time.Time{}
 }
 
-// approx orders thresholds whose calendar lengths differ (1m vs 30d).
-func (a Age) approx() time.Duration {
-	day := 24 * time.Hour
-	unit := map[byte]time.Duration{'h': time.Hour, 'd': day, 'w': 7 * day, 'm': 30 * day, 'y': 365 * day}[a.Unit]
-	return time.Duration(a.N) * unit
+// monthsBack clamps to the end of a shorter month: AddDate would turn
+// 31 March minus one month into 3 March and delete days early.
+func monthsBack(now time.Time, n int) time.Time {
+	y, m, d := now.Date()
+	first := time.Date(y, m-time.Month(n), 1, now.Hour(), now.Minute(), now.Second(), now.Nanosecond(), now.Location())
+	last := first.AddDate(0, 1, -1).Day()
+	return first.AddDate(0, 0, min(d, last)-1)
+}
+
+// maxAgeHours bounds thresholds (1000 years); "forever" covers anything longer.
+const maxAgeHours = 1000 * 365 * 24
+
+// approxHours orders thresholds whose calendar lengths differ (1m vs 30d).
+func (a Age) approxHours() int64 {
+	unit := map[byte]int64{'h': 1, 'd': 24, 'w': 7 * 24, 'm': 30 * 24, 'y': 365 * 24}[a.Unit]
+	return int64(a.N) * unit
 }
 
 // Tier keeps backups up to Age with granularity Keep.
@@ -129,7 +141,7 @@ func Parse(s string) (Policy, error) {
 			switch {
 			case prev.Age.Forever():
 				return nil, fmt.Errorf("tier %q follows %q; forever must be the last tier", t, prev)
-			case !t.Age.Forever() && t.Age.approx() <= prev.Age.approx():
+			case !t.Age.Forever() && t.Age.approxHours() <= prev.Age.approxHours():
 				return nil, fmt.Errorf("tier %q must be older than %q", t, prev)
 			case t.Keep < prev.Keep:
 				return nil, fmt.Errorf("tier %q keeps more than the younger %q", t, prev)
@@ -166,6 +178,9 @@ func parseTier(s string) (Tier, error) {
 		return Tier{}, fmt.Errorf("retention tier %q: age must be a positive number", s)
 	}
 	t.Age = Age{N: n, Unit: age[len(age)-1]}
+	if n > maxAgeHours || t.Age.approxHours() > maxAgeHours {
+		return Tier{}, fmt.Errorf("retention tier %q: age is over 1000 years; use forever", s)
+	}
 	return t, nil
 }
 
